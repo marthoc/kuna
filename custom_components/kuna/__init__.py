@@ -137,6 +137,7 @@ class KunaAccount:
         from pykuna import KunaAPI
 
         self._hass = hass
+        self._websession = websession
         self.account = KunaAPI(email, password, websession)
         self._recording_interval = recording_interval
         self._update_listeners = []
