@@ -124,6 +124,25 @@ class KunaCamera(Camera):
         """Check if we're in a backoff period due to API errors."""
         return self._backoff_until is not None and now < self._backoff_until
 
+    async def _check_api_status(self):
+        """Check if the Kuna API itself is healthy."""
+        session = self._account._websession
+        status_url = "https://server.kunasystems.com/api/v1/status/"
+
+        try:
+            async with session.get(status_url) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    detail = data.get("detail", "Unknown")
+                    _LOGGER.info(f"Kuna API status check: {detail}")
+                    return detail == "API is OK."
+                else:
+                    _LOGGER.warning(f"Kuna API status endpoint returned {response.status}")
+                    return False
+        except Exception as e:
+            _LOGGER.error(f"Failed to check Kuna API status: {e}")
+            return False
+
     async def _get_thumbnail_direct(self):
         """Fetch thumbnail directly with correct URL construction (fixes double-slash bug in pykuna)."""
         # Access the websession from KunaAccount and token from the camera object
@@ -187,8 +206,6 @@ class KunaCamera(Camera):
                         f"API rate limited for {self.name}. Backing off for {backoff_seconds} seconds "
                         f"(error count: {self._error_count})"
                     )
-                else:
-                    # For other errors, don't backoff, just log
-                    self._last_image = None
-                    return None
+                # For all errors, keep the stale image instead of clearing it
+                # This ensures the dashboard shows the last successful image
         return self._last_image

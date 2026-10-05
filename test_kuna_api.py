@@ -29,6 +29,22 @@ async def get_token(session, email, password):
             raise Exception(f"Auth failed: {response.status} - {error}")
 
 
+async def check_api_status(session):
+    """Check if the Kuna API itself is healthy."""
+    status_url = "https://server.kunasystems.com/api/v1/status/"
+
+    try:
+        async with session.get(status_url) as response:
+            if response.status == 200:
+                data = await response.json()
+                detail = data.get("detail", "Unknown")
+                return detail == "API is OK.", detail
+            else:
+                return False, f"Status endpoint returned {response.status}"
+    except Exception as e:
+        return False, str(e)
+
+
 async def test_thumbnail(session, token, camera_serial, live=True, event_id=None):
     """Fetch a single thumbnail and return status info."""
     if event_id:
@@ -47,13 +63,21 @@ async def test_thumbnail(session, token, camera_serial, live=True, event_id=None
             duration = (end - start).total_seconds()
             data = await response.read() if response.status == 200 else await response.text()
 
-            return {
+            result = {
                 "status": response.status,
                 "duration_ms": round(duration * 1000, 2),
                 "size_bytes": len(data) if response.status == 200 else 0,
                 "error": str(data)[:100] if response.status != 200 else None,
                 "timestamp": datetime.now().strftime("%H:%M:%S.%f")[:-3]
             }
+
+            # Check API status on 500-level errors
+            if response.status >= 500:
+                api_ok, status_detail = await check_api_status(session)
+                result["api_status_ok"] = api_ok
+                result["api_status_detail"] = status_detail
+
+            return result
     except Exception as e:
         end = datetime.now()
         duration = (end - start).total_seconds()
@@ -131,6 +155,13 @@ Examples:
 
             if result["error"]:
                 print(f"  Error: {result['error']}")
+
+            # Show API status if checked
+            if "api_status_ok" in result:
+                if result["api_status_ok"]:
+                    print(f"  API Status: ✓ {result['api_status_detail']}")
+                else:
+                    print(f"  API Status: ✗ {result['api_status_detail']}")
 
             # Wait before next request
             if i < args.count - 1:
