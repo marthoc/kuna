@@ -52,6 +52,8 @@ class KunaCamera(Camera):
         self._unique_id = "{}-Camera".format(self._camera.serial_number)
         self._last_image = None
         self._next_snapshot_at = None
+        self._error_count = 0
+        self._backoff_until = None
 
     @property
     def available(self):
@@ -118,11 +120,92 @@ class KunaCamera(Camera):
     def _ready_for_snapshot(self, now):
         return self._next_snapshot_at is None or now > self._next_snapshot_at
 
-    async def async_camera_image(self):
+    def _in_backoff(self, now):
+        """Check if we're in a backoff period due to API errors."""
+        return self._backoff_until is not None and now < self._backoff_until
+
+    async def _check_api_status(self):
+        """Check if the Kuna API itself is healthy."""
+        session = self._account._websession
+        status_url = "https://server.kunasystems.com/api/v1/status/"
+
+        try:
+            async with session.get(status_url) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    detail = data.get("detail", "Unknown")
+                    _LOGGER.info(f"Kuna API status check: {detail}")
+                    return detail == "API is OK."
+                else:
+                    _LOGGER.warning(f"Kuna API status endpoint returned {response.status}")
+                    return False
+        except Exception as e:
+            _LOGGER.error(f"Failed to check Kuna API status: {e}")
+            return False
+
+    async def _get_thumbnail_direct(self):
+        """Fetch thumbnail directly with correct URL construction (fixes double-slash bug in pykuna)."""
+        # Access the websession from KunaAccount and token from the camera object
+        session = self._account._websession
+
+        # Try to get token from camera object, if not available use the account
+        try:
+            token = self._camera.token
+        except AttributeError:
+            # Fallback: try to get from account
+            try:
+                token = self._account.account.token
+            except AttributeError:
+                # Last resort: use pykuna's method (which has the double-slash bug)
+                _LOGGER.warning("Could not access token, falling back to pykuna method")
+                _LOGGER.debug(f"Camera attributes: {dir(self._camera)}")
+                _LOGGER.debug(f"Account attributes: {dir(self._account.account)}")
+                return await self._camera.get_thumbnail()
+
+        # Construct URL correctly - no double slash when no event ID
+        url = f"https://server.kunasystems.com/api/v1/cameras/{self._camera.serial_number}/thumbnail/"
+        params = {"live": "1"}
+        headers = {"Authorization": f"Bearer {token}"}
+
+        async with session.get(url, headers=headers, params=params) as response:
+            if response.status == 200:
+                return await response.read()
+            else:
+                error_text = await response.text()
+                raise Exception(f"{response.status}: {error_text}")
+
+    async def async_camera_image(self, width: int | None = None, height: int | None = None):
         """Get and return an image from the camera, only once every stream_interval seconds."""
         stream_interval = timedelta(seconds=self._config[CONF_STREAM_INTERVAL])
         now = utcnow()
+
+        # If we're in backoff period, return cached image or None
+        if self._in_backoff(now):
+            _LOGGER.debug(f"In backoff period for {self.name}, returning cached image")
+            return self._last_image
+
         if self._ready_for_snapshot(now):
-            self._last_image = await self._camera.get_thumbnail()
-            self._next_snapshot_at = now + stream_interval
+            try:
+                # Use our direct thumbnail fetch instead of pykuna's buggy method
+                self._last_image = await self._get_thumbnail_direct()
+                self._next_snapshot_at = now + stream_interval
+                # Reset error count on success
+                self._error_count = 0
+                self._backoff_until = None
+            except Exception as e:
+                error_str = str(e)
+                self._error_count += 1
+                _LOGGER.error(f"Error fetching thumbnail for {self.name}: {error_str}")
+
+                # Implement exponential backoff for 503 errors
+                if "503" in error_str or "Service Unavailable" in error_str:
+                    # Exponential backoff: 2^error_count seconds, max 300 seconds (5 minutes)
+                    backoff_seconds = min(2 ** self._error_count, 300)
+                    self._backoff_until = now + timedelta(seconds=backoff_seconds)
+                    _LOGGER.warning(
+                        f"API rate limited for {self.name}. Backing off for {backoff_seconds} seconds "
+                        f"(error count: {self._error_count})"
+                    )
+                # For all errors, keep the stale image instead of clearing it
+                # This ensures the dashboard shows the last successful image
         return self._last_image

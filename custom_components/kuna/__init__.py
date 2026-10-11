@@ -69,10 +69,9 @@ async def async_setup_entry(hass, entry):
 
     hass.data[DOMAIN] = kuna
 
-    for component in KUNA_COMPONENTS:
-        hass.async_create_task(
-            hass.config_entries.async_forward_entry_setup(entry, component)
-        )
+    hass.async_create_task(
+        hass.config_entries.async_forward_entry_setups(entry, KUNA_COMPONENTS)
+    )
 
     async_track_time_interval(hass, kuna.update, update_interval)
 
@@ -138,6 +137,7 @@ class KunaAccount:
         from pykuna import KunaAPI
 
         self._hass = hass
+        self._websession = websession
         self.account = KunaAPI(email, password, websession)
         self._recording_interval = recording_interval
         self._update_listeners = []
